@@ -29,7 +29,170 @@ DONME        =   5.0        # Dönme sayısı (tur)
 POINTS       =  50          # Nokta sayısı (artırdıkça eğri daha pürüzsüz olur)
 PITCH_MODE   = 'linear'     # 'constant' | 'linear' | 'exponential'
 PITCH_FACTOR = -0.5         # Pozitif: pitch artar, negatif: pitch azalır
+HELIX_TYPE   = 'linear'     # 'linear' | 'exponential'
 # ────────────────────────────────────────────────────────────────────────────
+
+_CMD_ID = 'helixDialogCommand'
+_handlers = []
+
+
+class _HelixCommandExecuteHandler(adsk.core.CommandEventHandler):
+    def __init__(self):
+        super().__init__()
+
+    def notify(self, args):
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+
+        try:
+            design = adsk.fusion.Design.cast(app.activeProduct)
+            if not design:
+                ui.messageBox('Lütfen önce bir Fusion 360 tasarımı açın.')
+                return
+
+            inputs = args.command.commandInputs
+
+            plane_in = adsk.core.SelectionCommandInput.cast(inputs.itemById('plane'))
+            if plane_in.selectionCount < 1:
+                ui.messageBox('Lütfen bir düzlem veya planar yüz seçin.')
+                return
+
+            d_alt = adsk.core.ValueCommandInput.cast(inputs.itemById('dAlt')).value * 10.0
+            d_ust = adsk.core.ValueCommandInput.cast(inputs.itemById('dUst')).value * 10.0
+            yukseklik = adsk.core.ValueCommandInput.cast(inputs.itemById('yukseklik')).value * 10.0
+            donme = adsk.core.FloatSpinnerCommandInput.cast(inputs.itemById('donme')).value
+            points = adsk.core.IntegerSpinnerCommandInput.cast(inputs.itemById('points')).value
+            pitch_factor = adsk.core.FloatSpinnerCommandInput.cast(inputs.itemById('pitchFactor')).value
+
+            helix_type = adsk.core.DropDownCommandInput.cast(inputs.itemById('helixType')).selectedItem.name
+            pitch_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById('pitchMode')).selectedItem.name
+
+            if d_alt <= 0 or d_ust <= 0:
+                ui.messageBox("Alt ve üst çap değerleri 0'dan büyük olmalıdır.")
+                return
+
+            if yukseklik <= 0:
+                ui.messageBox("Yükseklik 0'dan büyük olmalıdır.")
+                return
+
+            if points < 2:
+                ui.messageBox('Nokta sayısı en az 2 olmalıdır.')
+                return
+
+            root = design.rootComponent
+            target_plane = plane_in.selection(0).entity
+            sketch = root.sketches.add(target_plane)
+
+            if helix_type == 'linear':
+                sketch.name = 'Heliks - Doğrusal Daralan'
+                coords = _compute_points_linear(
+                    d_alt,
+                    d_ust,
+                    yukseklik,
+                    donme,
+                    points,
+                    pitch_mode=pitch_mode,
+                    pitch_factor=pitch_factor,
+                )
+            else:
+                sketch.name = 'Heliks - Üstel Daralan'
+                coords = _compute_points_exponential(
+                    d_alt,
+                    d_ust,
+                    yukseklik,
+                    donme,
+                    points,
+                    pitch_mode=pitch_mode,
+                    pitch_factor=pitch_factor,
+                )
+
+            _add_spline_to_sketch(sketch, coords)
+
+            ui.messageBox(
+                f"Heliks başarıyla oluşturuldu!\n\n"
+                f"  Heliks tipi   : {helix_type}\n"
+                f"  Alt çap       : {d_alt} mm\n"
+                f"  Üst çap       : {d_ust} mm\n"
+                f"  Baz yükseklik : {yukseklik} mm\n"
+                f"  Dönme         : {donme} tur\n"
+                f"  Nokta sayısı  : {points}\n"
+                f"  Pitch modu    : {pitch_mode}\n"
+                f"  Pitch oranı   : {pitch_factor}"
+            )
+
+        except Exception as e:
+            ui.messageBox(f'Hata: {str(e)}')
+
+
+class _HelixCommandDestroyHandler(adsk.core.CommandEventHandler):
+    def __init__(self):
+        super().__init__()
+
+    def notify(self, args):
+        adsk.terminate()
+
+
+class _HelixCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def __init__(self):
+        super().__init__()
+
+    def notify(self, args):
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+
+        try:
+            design = adsk.fusion.Design.cast(app.activeProduct)
+            if not design:
+                ui.messageBox('Lütfen önce bir Fusion 360 tasarımı açın.')
+                return
+
+            cmd = args.command
+            inputs = cmd.commandInputs
+
+            plane_in = inputs.addSelectionInput('plane', 'Plane', 'Düzlem veya planar yüz seçin')
+            plane_in.addSelectionFilter('ConstructionPlanes')
+            plane_in.addSelectionFilter('PlanarFaces')
+            plane_in.setSelectionLimits(1, 1)
+            plane_in.addSelection(design.rootComponent.xYConstructionPlane)
+
+            inputs.addValueInput('dAlt', 'Alt çap', 'mm', adsk.core.ValueInput.createByString(f'{D_ALT} mm'))
+            inputs.addValueInput('dUst', 'Üst çap', 'mm', adsk.core.ValueInput.createByString(f'{D_UST} mm'))
+            inputs.addValueInput('yukseklik', 'Yükseklik', 'mm', adsk.core.ValueInput.createByString(f'{YUKSEKLIK} mm'))
+
+            inputs.addFloatSpinnerCommandInput('donme', 'Revolutions', '', 0.01, 10000.0, 0.1, DONME)
+            inputs.addIntegerSpinnerCommandInput('points', 'Resolution', 2, 5000, 1, POINTS)
+
+            pitch_mode_dd = inputs.addDropDownCommandInput(
+                'pitchMode',
+                'Pitch mode',
+                adsk.core.DropDownStyles.TextListDropDownStyle,
+            )
+            pitch_mode_items = pitch_mode_dd.listItems
+            pitch_mode_items.add('constant', PITCH_MODE == 'constant')
+            pitch_mode_items.add('linear', PITCH_MODE == 'linear')
+            pitch_mode_items.add('exponential', PITCH_MODE == 'exponential')
+
+            inputs.addFloatSpinnerCommandInput('pitchFactor', 'Pitch factor', '', -100.0, 100.0, 0.05, PITCH_FACTOR)
+
+            helix_type_dd = inputs.addDropDownCommandInput(
+                'helixType',
+                'Helix type',
+                adsk.core.DropDownStyles.TextListDropDownStyle,
+            )
+            helix_items = helix_type_dd.listItems
+            helix_items.add('linear', HELIX_TYPE == 'linear')
+            helix_items.add('exponential', HELIX_TYPE == 'exponential')
+
+            on_execute = _HelixCommandExecuteHandler()
+            cmd.execute.add(on_execute)
+            _handlers.append(on_execute)
+
+            on_destroy = _HelixCommandDestroyHandler()
+            cmd.destroy.add(on_destroy)
+            _handlers.append(on_destroy)
+
+        except Exception as e:
+            ui.messageBox(f'Hata: {str(e)}')
 
 
 def _z_from_pitch_progress(t_norm, yukseklik, pitch_mode, pitch_factor):
@@ -105,59 +268,55 @@ def _add_spline_to_sketch(sketch, coords_mm):
 
 
 def run(context):
+    app = adsk.core.Application.get()
     ui = None
     try:
-        app    = adsk.core.Application.get()
-        ui     = app.userInterface
+        ui = app.userInterface
         design = adsk.fusion.Design.cast(app.activeProduct)
 
         if not design:
             ui.messageBox("Lütfen önce bir Fusion 360 tasarımı açın.")
             return
 
-        root = design.rootComponent
+        cmd_def = ui.commandDefinitions.itemById(_CMD_ID)
+        if cmd_def:
+            cmd_def.deleteMe()
 
-        # ── Doğrusal Heliks ─────────────────────────────────────────────────
-        sketch_lin = root.sketches.add(root.xYConstructionPlane)
-        sketch_lin.name = "Heliks - Doğrusal Daralan"
-
-        coords_lin = _compute_points_linear(
-            D_ALT,
-            D_UST,
-            YUKSEKLIK,
-            DONME,
-            POINTS,
-            pitch_mode=PITCH_MODE,
-            pitch_factor=PITCH_FACTOR,
+        cmd_def = ui.commandDefinitions.addButtonDefinition(
+            _CMD_ID,
+            'Helix',
+            'Heliks parametrelerini girip çizim oluşturur.',
         )
-        _add_spline_to_sketch(sketch_lin, coords_lin)
 
-        # ── Üstel Heliks ────────────────────────────────────────────────────
-        sketch_exp = root.sketches.add(root.xYConstructionPlane)
-        sketch_exp.name = "Heliks - Üstel Daralan"
+        on_created = _HelixCommandCreatedHandler()
+        cmd_def.commandCreated.add(on_created)
+        _handlers.append(on_created)
 
-        coords_exp = _compute_points_exponential(
-            D_ALT,
-            D_UST,
-            YUKSEKLIK,
-            DONME,
-            POINTS,
-            pitch_mode=PITCH_MODE,
-            pitch_factor=PITCH_FACTOR,
-        )
-        _add_spline_to_sketch(sketch_exp, coords_exp)
-
-        ui.messageBox(
-            f"İki heliks başarıyla oluşturuldu!\n\n"
-            f"  Alt çap       : {D_ALT} mm\n"
-            f"  Üst çap       : {D_UST} mm\n"
-            f"  Baz yükseklik : {YUKSEKLIK} mm\n"
-            f"  Dönme         : {DONME} tur\n"
-            f"  Nokta sayısı  : {POINTS}\n"
-            f"  Pitch modu    : {PITCH_MODE}\n"
-            f"  Pitch oranı   : {PITCH_FACTOR}"
-        )
+        cmd_def.execute()
+        adsk.autoTerminate(False)
 
     except Exception as e:
         if ui:
             ui.messageBox(f"Hata: {str(e)}")
+
+
+def stop(context):
+    app = adsk.core.Application.get()
+    ui = app.userInterface if app else None
+    try:
+        if ui:
+            cmd_def = ui.commandDefinitions.itemById(_CMD_ID)
+            if cmd_def:
+                cmd_def.deleteMe()
+    except Exception:
+        pass
+
+    try:
+        adsk.terminate()
+    except Exception:
+        pass
+
+    try:
+        _handlers.clear()
+    except Exception:
+        pass
